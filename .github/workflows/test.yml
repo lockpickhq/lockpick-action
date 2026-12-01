@@ -115,6 +115,33 @@ jobs:
           [ "$COUNTED" = 0 ]
           [ "$BLOCKING" = 0 ]
 
+  # On a pull request: only what the PR adds to the fixture is counted and
+  # commented. A PR that leaves the fixture alone counts 0 and posts nothing.
+  pr-comment:
+    name: PR comment with new findings only
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out and fetch the base commit
+      pull-requests: write # the action keeps its PR comment up to date
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./
+        id: lockpick
+        with:
+          path: test/fixtures/vulnerable
+          fail-on: none
+          sarif: "false"
+      - shell: bash
+        env:
+          FINDINGS: ${{ steps.lockpick.outputs.findings }}
+          COUNTED: ${{ steps.lockpick.outputs.new-findings }}
+        run: |
+          echo "findings=$FINDINGS new=$COUNTED"
+          [ "$COUNTED" -lt "$FINDINGS" ]
+
   # The installer refuses anything that is not exactly what the release
   # workflow signed.
   tamper:
