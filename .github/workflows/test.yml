@@ -79,7 +79,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read # check out and fetch the base commit
-      pull-requests: write # the action keeps its PR comment up to date
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,6 +103,7 @@ jobs:
           path: test/fixtures/vulnerable
           baseline: lockpick-baseline.json
           sarif: "false"
+          comment: "false" # the pr-comment job owns the PR comment
       - shell: bash
         env:
           FINDINGS: ${{ steps.second.outputs.findings }}
