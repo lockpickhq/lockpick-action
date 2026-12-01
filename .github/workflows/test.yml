@@ -138,9 +138,16 @@ jobs:
         env:
           FINDINGS: ${{ steps.lockpick.outputs.findings }}
           COUNTED: ${{ steps.lockpick.outputs.new-findings }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           echo "findings=$FINDINGS new=$COUNTED"
-          [ "$COUNTED" -lt "$FINDINGS" ]
+          # The action fetched the base commit. A PR that adds the fixture
+          # counts all of it; one that only changes it counts less.
+          if git cat-file -e "$BASE_SHA:test/fixtures/vulnerable" 2>/dev/null; then
+            [ "$COUNTED" -lt "$FINDINGS" ]
+          else
+            [ "$COUNTED" = "$FINDINGS" ]
+          fi
 
   # The installer refuses anything that is not exactly what the release
   # workflow signed.
