@@ -27,11 +27,11 @@ inputs:
     required: false
     default: ""
   sarif:
-    description: Upload SARIF to GitHub code scanning (needs `security-events: write`).
+    description: "Upload SARIF to GitHub code scanning (needs `security-events: write`)."
     required: false
     default: "true"
   comment:
-    description: On pull requests, keep one comment up to date with the new findings (needs `pull-requests: write`). Skipped for forks, whose token is read-only.
+    description: "On pull requests, keep one comment up to date with the new findings (needs `pull-requests: write`). Skipped for forks, whose token is read-only."
     required: false
     default: "true"
   summary:

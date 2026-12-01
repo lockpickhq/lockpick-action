@@ -1,0 +1,8 @@
+# zizmor (https://docs.zizmor.sh) audits the workflows and action.yml in CI.
+rules:
+  # Every action is pinned to a full commit SHA, with the version in a
+  # comment; Renovate keeps both up to date.
+  unpinned-uses:
+    config:
+      policies:
+        "*": hash-pin
