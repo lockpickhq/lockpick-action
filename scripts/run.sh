@@ -51,8 +51,11 @@ if [ "$LP_EVENT" = pull_request ]; then
        GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN:-}" | base64 | tr -d '\n')" \
        git -C "$ws" -c core.fsmonitor=false fetch --quiet --no-tags --depth=1 origin "$LP_BASE_SHA" 2>/dev/null \
        && git -C "$ws" -c core.fsmonitor=false archive --format=tar "$LP_BASE_SHA" | tar -x -C "$base_dir"; then
-      scan "$base_dir/$path" --json "$out/base.json"
-      jq -r '.findings[].fingerprint' "$out/base.json" >> "$known"
+      # A folder the pull request creates had no findings before it.
+      if [ -d "$base_dir/$path" ]; then
+        scan "$base_dir/$path" --json "$out/base.json"
+        jq -r '.findings[].fingerprint' "$out/base.json" >> "$known"
+      fi
       compared="${LP_BASE_SHA:0:12}"
     else
       echo "::warning title=Lockpick::could not read the base commit; every finding counts"

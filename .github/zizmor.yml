@@ -6,3 +6,7 @@ rules:
     config:
       policies:
         "*": hash-pin
+  # The tests run the action at the commit under test with `uses: ./`, the
+  # documented way to test an action in its own repository.
+  self-repository:
+    disable: true

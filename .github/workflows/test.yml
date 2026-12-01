@@ -72,11 +72,10 @@ jobs:
           sarif: "false"
           comment: "false"
 
-  # On a pull request the fixture is unchanged, so nothing is new: the gate
-  # must pass even though the fixture is full of holes.
-  new-only:
-    name: only new findings count on a PR
-    if: github.event_name == 'pull_request'
+  # Findings already known (a baseline report, or the base commit on a pull
+  # request) do not count: the gate passes on a fixture full of holes.
+  known-findings:
+    name: known findings do not count
     runs-on: ubuntu-latest
     permissions:
       contents: read # check out and fetch the base commit
@@ -85,19 +84,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./
-        id: lockpick
+      - name: First run, to get a report
+        id: first
+        uses: ./
         with:
           path: test/fixtures/vulnerable
+          fail-on: none
+          sarif: "false"
+          comment: "false"
+      - name: Keep the report as a baseline
+        shell: bash
+        env:
+          REPORT: ${{ steps.first.outputs.report }}
+        run: cp "$REPORT" "$GITHUB_WORKSPACE/lockpick-baseline.json"
+      - name: Second run with the baseline
+        id: second
+        uses: ./
+        with:
+          path: test/fixtures/vulnerable
+          baseline: lockpick-baseline.json
           sarif: "false"
       - shell: bash
         env:
-          COUNTED: ${{ steps.lockpick.outputs.new-findings }}
-          FINDINGS: ${{ steps.lockpick.outputs.findings }}
+          FINDINGS: ${{ steps.second.outputs.findings }}
+          COUNTED: ${{ steps.second.outputs.new-findings }}
+          BLOCKING: ${{ steps.second.outputs.blocking }}
         run: |
-          echo "findings=$FINDINGS new=$COUNTED"
+          echo "findings=$FINDINGS counted=$COUNTED blocking=$BLOCKING"
           [ "$FINDINGS" -gt 0 ]
           [ "$COUNTED" = 0 ]
+          [ "$BLOCKING" = 0 ]
 
   # The installer refuses anything that is not exactly what the release
   # workflow signed.

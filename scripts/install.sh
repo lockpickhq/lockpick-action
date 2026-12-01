@@ -55,10 +55,12 @@ cosign verify-blob \
 
 expected="$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1; exit }' "$dir/SHA256SUMS")"
 [ -n "$expected" ] || die "SHA256SUMS has no entry for $asset"
+# Hash from stdin: with a file name, sha256sum on Windows escapes the
+# backslashes in the path and prefixes the hash with "\".
 if command -v sha256sum >/dev/null 2>&1; then
-  actual="$(sha256sum "$dir/$asset" | awk '{print $1}')"
+  actual="$(sha256sum < "$dir/$asset" | awk '{print $1}')"
 else
-  actual="$(shasum -a 256 "$dir/$asset" | awk '{print $1}')"
+  actual="$(shasum -a 256 < "$dir/$asset" | awk '{print $1}')"
 fi
 [ "$expected" = "$actual" ] || die "checksum mismatch for $asset (expected $expected, got $actual)"
 
