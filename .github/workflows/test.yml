@@ -1,0 +1,138 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: shellcheck scripts/*.sh
+      - name: zizmor
+        uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+        with:
+          advanced-security: false
+          persona: pedantic
+
+  scan:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the action on a vulnerable app
+        id: lockpick
+        uses: ./
+        continue-on-error: true
+        with:
+          path: test/fixtures/vulnerable
+          fail-on: critical
+          new-only: "false"
+          sarif: "false"
+          comment: "false"
+      - name: It found the holes and failed the job
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.lockpick.outcome }}
+          FINDINGS: ${{ steps.lockpick.outputs.findings }}
+          BLOCKING: ${{ steps.lockpick.outputs.blocking }}
+          SARIF: ${{ steps.lockpick.outputs.sarif-file }}
+        run: |
+          echo "outcome=$OUTCOME findings=$FINDINGS blocking=$BLOCKING"
+          [ "$OUTCOME" = failure ]
+          [ "$FINDINGS" -gt 0 ]
+          [ "$BLOCKING" -gt 0 ]
+          [ -s "$SARIF" ]
+      - name: A clean folder passes
+        id: clean
+        uses: ./
+        with:
+          path: test/fixtures/clean
+          sarif: "false"
+          comment: "false"
+
+  # On a pull request the fixture is unchanged, so nothing is new: the gate
+  # must pass even though the fixture is full of holes.
+  new-only:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./
+        id: lockpick
+        with:
+          path: test/fixtures/vulnerable
+          sarif: "false"
+      - shell: bash
+        env:
+          COUNTED: ${{ steps.lockpick.outputs.new-findings }}
+          FINDINGS: ${{ steps.lockpick.outputs.findings }}
+        run: |
+          echo "findings=$FINDINGS new=$COUNTED"
+          [ "$FINDINGS" -gt 0 ]
+          [ "$COUNTED" = 0 ]
+
+  # The installer refuses anything that is not exactly what the release
+  # workflow signed.
+  tamper:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+      - name: Refuses a changed archive, a changed SHA256SUMS and the wrong version's signature
+        shell: bash
+        run: |
+          set -u
+          v=0.1.2
+          src="$RUNNER_TEMP/release"
+          mkdir -p "$src"
+          for f in lockpick-x86_64-unknown-linux-musl.tar.gz SHA256SUMS SHA256SUMS.sigstore.json; do
+            curl --proto '=https' --tlsv1.2 -fsSL -o "$src/$f" "https://github.com/lockpickhq/lockpick-releases/releases/download/v$v/$f"
+          done
+          export GITHUB_OUTPUT="$RUNNER_TEMP/out"
+          expect_fail() { # name, then env assignments
+            name="$1"; shift
+            if env "$@" bash scripts/install.sh; then echo "::error::accepted: $name"; exit 1; fi
+            echo "refused, as expected: $name"
+          }
+          # Untouched files install.
+          LP_VERSION=$v LP_ASSET_DIR="$src" bash scripts/install.sh
+
+          bad="$RUNNER_TEMP/bad-archive"; cp -r "$src" "$bad"
+          printf 'x' >> "$bad/lockpick-x86_64-unknown-linux-musl.tar.gz"
+          expect_fail "one byte appended to the archive" LP_VERSION=$v LP_ASSET_DIR="$bad"
+
+          bad="$RUNNER_TEMP/bad-sums"; cp -r "$src" "$bad"
+          sha256sum "$bad/lockpick-x86_64-unknown-linux-musl.tar.gz" | sed 's|  .*/|  |' > "$bad/SHA256SUMS"
+          printf 'x' >> "$bad/lockpick-x86_64-unknown-linux-musl.tar.gz"
+          sha256sum "$bad/lockpick-x86_64-unknown-linux-musl.tar.gz" | sed 's|  .*/|  |' > "$bad/SHA256SUMS"
+          expect_fail "SHA256SUMS rewritten to match a changed archive" LP_VERSION=$v LP_ASSET_DIR="$bad"
+
+          expect_fail "a signature made for another version" LP_VERSION=0.1.1 LP_ASSET_DIR="$src"
+          expect_fail "a version that does not exist" LP_VERSION=0.0.0
+          expect_fail "an option-like version" LP_VERSION=--help
+          expect_fail "a releases repo with a path" LP_VERSION=$v LP_RELEASES_REPO=../../evil

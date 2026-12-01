@@ -1,0 +1,125 @@
+name: Lockpick security scan
+description: Find the security holes AI-built apps ship with (leaked keys, Supabase without RLS, open Firebase rules, unverified webhooks), with a verified binary, SARIF, a PR comment with only new findings and a job summary.
+author: lockpickhq
+branding:
+  icon: lock
+  color: gray-dark
+
+inputs:
+  version:
+    description: Lockpick release to run (exact version, like 0.1.2). Each release of this action pins a tested default.
+    required: false
+    default: "0.1.2"
+  path:
+    description: Folder to scan, relative to the workspace.
+    required: false
+    default: "."
+  fail-on:
+    description: "Fail the job on findings at or above this severity: critical, high, medium, low, info or none. On pull requests only new findings count (see new-only)."
+    required: false
+    default: high
+  new-only:
+    description: On pull requests, compare with the base commit and fail, comment and summarize only on findings the pull request adds.
+    required: false
+    default: "true"
+  baseline:
+    description: Optional path to a Lockpick JSON report; findings already in it (same fingerprint) do not fail the job.
+    required: false
+    default: ""
+  sarif:
+    description: Upload SARIF to GitHub code scanning (needs `security-events: write`).
+    required: false
+    default: "true"
+  comment:
+    description: On pull requests, keep one comment up to date with the new findings (needs `pull-requests: write`). Skipped for forks, whose token is read-only.
+    required: false
+    default: "true"
+  summary:
+    description: Write a job summary.
+    required: false
+    default: "true"
+  lang:
+    description: Language of the texts, en or pt.
+    required: false
+    default: en
+  token:
+    description: Token used for the PR comment and to fetch the base commit.
+    required: false
+    default: ${{ github.token }}
+  releases-repo:
+    description: Repository the binaries are downloaded from. The signature must still come from lockpickhq/lockpick's release workflow.
+    required: false
+    default: lockpickhq/lockpick-releases
+
+outputs:
+  findings:
+    description: Number of findings in the scanned folder.
+    value: ${{ steps.run.outputs.findings }}
+  new-findings:
+    description: Number of findings that count for the gate (new ones on pull requests).
+    value: ${{ steps.run.outputs.new-findings }}
+  blocking:
+    description: Number of counted findings at or above fail-on.
+    value: ${{ steps.run.outputs.blocking }}
+  report:
+    description: Path of the JSON report.
+    value: ${{ steps.run.outputs.report }}
+  sarif-file:
+    description: Path of the SARIF file.
+    value: ${{ steps.run.outputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    # Inputs reach the scripts only through the environment, never pasted
+    # into a command line.
+    - name: Install cosign
+      uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+
+    - name: Install a verified Lockpick
+      id: install
+      shell: bash
+      env:
+        LP_VERSION: ${{ inputs.version }}
+        LP_RELEASES_REPO: ${{ inputs.releases-repo }}
+        LP_ACTION_PATH: ${{ github.action_path }}
+      run: bash "$LP_ACTION_PATH/scripts/install.sh"
+
+    - name: Scan
+      id: run
+      shell: bash
+      env:
+        LP_BIN: ${{ steps.install.outputs.bin }}
+        LP_PATH: ${{ inputs.path }}
+        LP_FAIL_ON: ${{ inputs.fail-on }}
+        LP_NEW_ONLY: ${{ inputs.new-only }}
+        LP_BASELINE: ${{ inputs.baseline }}
+        LP_SUMMARY: ${{ inputs.summary }}
+        LP_COMMENT: ${{ inputs.comment }}
+        LP_LANG: ${{ inputs.lang }}
+        LP_ACTION_PATH: ${{ github.action_path }}
+        LP_EVENT: ${{ github.event_name }}
+        LP_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        LP_PR_NUMBER: ${{ github.event.pull_request.number }}
+        LP_PR_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: bash "$LP_ACTION_PATH/scripts/run.sh"
+
+    - name: Upload SARIF
+      if: ${{ always() && inputs.sarif == 'true' && steps.run.outputs.sarif-file != '' }}
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      with:
+        sarif_file: ${{ steps.run.outputs.sarif-file }}
+        category: lockpick
+
+    - name: Gate
+      if: ${{ always() && steps.run.outputs.blocking != '' }}
+      shell: bash
+      env:
+        LP_BLOCKING: ${{ steps.run.outputs.blocking }}
+        LP_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        if [ "$LP_BLOCKING" != "0" ]; then
+          echo "::error title=Lockpick::$LP_BLOCKING finding(s) at or above $LP_FAIL_ON"
+          exit 1
+        fi
