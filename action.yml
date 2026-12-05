@@ -1,0 +1,106 @@
+# Lockpick's GitHub Action. See README.md.
+#
+# Permissions the calling job needs (nothing else):
+#   contents: read          check out the code
+#   security-events: write  upload SARIF to code scanning (input sarif)
+#   pull-requests: write    the pull request comment (input comment)
+name: Lockpick
+description: Scan an AI-built app for leaked keys, open databases and other holes, with a verified lockpick binary. SARIF, job summary and a PR comment with only the new findings.
+author: Lockpick
+branding:
+  icon: lock
+  color: gray-dark
+
+inputs:
+  path:
+    description: Folder to scan.
+    default: "."
+  version:
+    description: lockpick version to download and verify (0.2.0 or later, the first with `lockpick ci`).
+    default: "0.2.0"
+  fail-on:
+    description: Fail on a new finding of this severity or worse (critical, high, medium, low, info, none). Empty uses lockpick.toml, else high.
+    default: ""
+  baseline:
+    description: Report only findings not in this baseline, a git ref (origin/main) or a file from `lockpick ci --write-baseline`. Empty uses lockpick.toml; on a pull request, the target branch when the checkout has it (fetch-depth 0).
+    default: ""
+  diff:
+    description: Report only findings new since the branch forked off this ref (merge base). Cannot be set together with baseline.
+    default: ""
+  sarif:
+    description: Write SARIF and upload it to code scanning (true or false). Needs security-events write.
+    default: "true"
+  comment:
+    description: On a pull_request run, post the summary as a pull request comment and keep it up to date (true or false). Needs pull-requests write.
+    default: "true"
+  lang:
+    description: Language of the report (en or pt). Empty uses lockpick.toml or the runner's locale.
+    default: ""
+  github-token:
+    description: Token for the pull request comment. Only passed to lockpick on a pull_request run with comment true.
+    default: ${{ github.token }}
+
+outputs:
+  exit-code:
+    description: Exit code of `lockpick ci`, 0 nothing new at or above fail-on, 1 new findings, 2 error.
+    value: ${{ steps.run.outputs.exit-code }}
+  sarif-file:
+    description: Path of the SARIF file, when sarif is true.
+    value: ${{ steps.run.outputs.sarif }}
+  version:
+    description: lockpick version that ran.
+    value: ${{ steps.fetch.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - id: fetch
+      name: Download lockpick
+      shell: bash
+      env:
+        LP_VERSION: ${{ inputs.version }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/fetch.sh"
+
+    - name: Install cosign
+      if: steps.fetch.outputs.sigstore == 'true'
+      uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+
+    - id: verify
+      name: Verify signatures and checksum
+      shell: bash
+      env:
+        LP_DIR: ${{ steps.fetch.outputs.dir }}
+        LP_VERSION: ${{ steps.fetch.outputs.version }}
+        LP_ARCHIVE: ${{ steps.fetch.outputs.archive }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/verify.sh"
+
+    - id: run
+      name: lockpick ci
+      shell: bash
+      env:
+        LP_BIN: ${{ steps.verify.outputs.bin }}
+        LP_PATH: ${{ inputs.path }}
+        LP_BASELINE: ${{ inputs.baseline }}
+        LP_DIFF: ${{ inputs.diff }}
+        LP_FAIL_ON: ${{ inputs.fail-on }}
+        LP_SARIF: ${{ inputs.sarif }}
+        LP_COMMENT: ${{ inputs.comment }}
+        LP_LANG: ${{ inputs.lang }}
+        GITHUB_TOKEN: ${{ (inputs.comment == 'true' && github.event_name == 'pull_request') && inputs.github-token || '' }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/run.sh"
+
+    # A fork's pull request gets a read-only token: the upload fails there,
+    # and that must not hide the result of the scan.
+    - name: Upload SARIF
+      if: inputs.sarif == 'true' && steps.run.outputs.sarif != ''
+      continue-on-error: ${{ github.event.pull_request.head.repo.fork == true }}
+      uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+      with:
+        sarif_file: ${{ steps.run.outputs.sarif }}
+        category: lockpick
+
+    - name: Result
+      shell: bash
+      env:
+        CODE: ${{ steps.run.outputs.exit-code }}
+      run: exit "$CODE"
