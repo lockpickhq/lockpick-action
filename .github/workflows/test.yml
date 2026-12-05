@@ -1,27 +1,58 @@
+# Tests of the action itself.
+#
+#   lint    actionlint + shellcheck
+#   verify  on every runner OS: a published release is downloaded and its
+#           Sigstore signature and checksum verify; tampered or unsigned
+#           files, and a signature for another tag, are refused
+#   ci      `lockpick ci` on a fixture with one old and one new secret fails
+#           for the new one only; on a pull request, lockpick posts one
+#           comment and updates it on the next run
+#
+# Until lockpick 0.2.0 (the first release with `lockpick ci`) is published,
+# `ci` runs scripts/run.sh with lockpick built from a pinned commit of
+# lockpickhq/lockpick, and `verify` uses 0.1.2, which the action must refuse
+# after verifying it. Once 0.2.0 is out, both use `uses: ./` with it.
 name: test
 
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
+  workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: test-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # A published release, signed with Sigstore, without `lockpick ci`.
+  OLD: "0.1.2"
+  # lockpickhq/lockpick main with `lockpick ci` (merge of #23).
+  LOCKPICK_SHA: caf914d2d3c36bf75b62c4a03190c7c2ad075ddd
 
 jobs:
   lint:
-    name: shellcheck + zizmor
+    name: shellcheck + actionlint + zizmor
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: shellcheck
-        run: shellcheck scripts/*.sh
+        run: shellcheck scripts/*.sh test/*.sh
+      - name: actionlint (pinned, checksum verified)
+        run: |
+          v=1.7.12
+          sum=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          f="actionlint_${v}_linux_amd64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/rhysd/actionlint/releases/download/v$v/$f"
+          echo "$sum  $RUNNER_TEMP/$f" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
       - name: zizmor
         uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
         with:
@@ -30,165 +61,239 @@ jobs:
           persona: regular
           min-severity: low
 
-  scan:
-    name: scan (${{ matrix.os }})
+  verify:
+    name: verify (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run the action on a vulnerable app
-        id: lockpick
+      - id: fetch
+        env:
+          LP_VERSION: ${{ env.OLD }}
+        run: bash scripts/fetch.sh
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+
+      - name: A signed release verifies (and 0.1.2 is refused for having no ci)
+        env:
+          LP_DIR: ${{ steps.fetch.outputs.dir }}
+          LP_VERSION: ${{ steps.fetch.outputs.version }}
+          LP_ARCHIVE: ${{ steps.fetch.outputs.archive }}
+        run: |
+          [ "$(head -c 1 "$LP_DIR/SHA256SUMS.sigstore.json")" = "{" ]
+          if bash scripts/verify.sh >log 2>&1; then cat log; echo "0.1.2 has no ci and must be refused"; exit 1; fi
+          cat log
+          grep -q "^ok: SHA256SUMS signed by https://github.com/lockpickhq/lockpick/.github/workflows/release.yml@refs/tags/v$LP_VERSION" log
+          grep -q "^ok: $LP_ARCHIVE matches SHA256SUMS" log
+          grep -q "has no 'lockpick ci'" log
+
+      - name: Refused - archive does not match SHA256SUMS
+        env:
+          LP_DIR: ${{ steps.fetch.outputs.dir }}
+          LP_VERSION: ${{ steps.fetch.outputs.version }}
+          LP_ARCHIVE: ${{ steps.fetch.outputs.archive }}
+        run: |
+          d="$RUNNER_TEMP/tampered"; cp -R "$LP_DIR" "$d"; rm -rf "$d/bin"
+          printf 'x' >>"$d/$LP_ARCHIVE"
+          if LP_DIR="$d" bash scripts/verify.sh >log 2>&1; then cat log; exit 1; fi
+          cat log; grep -q "does not match SHA256SUMS" log
+
+      - name: Refused - SHA256SUMS changed after signing
+        env:
+          LP_DIR: ${{ steps.fetch.outputs.dir }}
+          LP_VERSION: ${{ steps.fetch.outputs.version }}
+          LP_ARCHIVE: ${{ steps.fetch.outputs.archive }}
+        run: |
+          d="$RUNNER_TEMP/resummed"; cp -R "$LP_DIR" "$d"; rm -rf "$d/bin"
+          printf 'x' >>"$d/$LP_ARCHIVE"
+          sum="$( (command -v sha256sum >/dev/null && sha256sum "$d/$LP_ARCHIVE" || shasum -a 256 "$d/$LP_ARCHIVE") | cut -d' ' -f1)"
+          awk -v f="$LP_ARCHIVE" -v s="$sum" '$2 == f { $1 = s } { print }' "$LP_DIR/SHA256SUMS" >"$d/SHA256SUMS"
+          if LP_DIR="$d" bash scripts/verify.sh >log 2>&1; then cat log; exit 1; fi
+          cat log; grep -q "Sigstore signature of SHA256SUMS does not verify" log
+
+      - name: Refused - no signature
+        env:
+          LP_DIR: ${{ steps.fetch.outputs.dir }}
+          LP_VERSION: ${{ steps.fetch.outputs.version }}
+          LP_ARCHIVE: ${{ steps.fetch.outputs.archive }}
+        run: |
+          d="$RUNNER_TEMP/unsigned"; cp -R "$LP_DIR" "$d"; rm -rf "$d/bin"
+          rm "$d/SHA256SUMS.sigstore.json"
+          if LP_DIR="$d" bash scripts/verify.sh >log 2>&1; then cat log; exit 1; fi
+          cat log; grep -q "has no signature of SHA256SUMS" log
+
+      - name: Refused - signature of another release (0.1.1 files claimed as 0.1.2)
+        env:
+          LP_ARCHIVE: ${{ steps.fetch.outputs.archive }}
+        run: |
+          LP_VERSION=0.1.1 GITHUB_OUTPUT="$RUNNER_TEMP/older" bash scripts/fetch.sh
+          d="$(sed -n 's/^dir=//p' "$RUNNER_TEMP/older")"
+          if LP_DIR="$d" LP_VERSION="$OLD" bash scripts/verify.sh >log 2>&1; then cat log; exit 1; fi
+          cat log; grep -q "Sigstore signature of SHA256SUMS does not verify" log
+
+      - name: Refused - bad version input, unpublished version
+        run: |
+          for v in '0.2' '0.1.2; echo pwned' '::error::x' '9.9.9'; do
+            if LP_VERSION="$v" GITHUB_OUTPUT="$RUNNER_TEMP/bad" bash scripts/fetch.sh >log 2>&1; then
+              cat log; echo "version '$v' was accepted"; exit 1
+            fi
+            cat log
+          done
+          ! grep -q pwned log
+
+      - id: action
+        name: The action refuses a release without lockpick ci
         uses: ./
         continue-on-error: true
         with:
-          path: test/fixtures/vulnerable
-          fail-on: critical
-          new-only: "false"
+          version: ${{ env.OLD }}
           sarif: "false"
           comment: "false"
-      - name: It found the holes and failed the job
-        shell: bash
+      - name: ...and fails
         env:
-          OUTCOME: ${{ steps.lockpick.outcome }}
-          FINDINGS: ${{ steps.lockpick.outputs.findings }}
-          BLOCKING: ${{ steps.lockpick.outputs.blocking }}
-          SARIF: ${{ steps.lockpick.outputs.sarif-file }}
-        run: |
-          echo "outcome=$OUTCOME findings=$FINDINGS blocking=$BLOCKING"
-          [ "$OUTCOME" = failure ]
-          [ "$FINDINGS" -gt 0 ]
-          [ "$BLOCKING" -gt 0 ]
-          [ -s "$SARIF" ]
-      - name: A clean folder passes
-        id: clean
-        uses: ./
-        with:
-          path: test/fixtures/clean
-          sarif: "false"
-          comment: "false"
+          OUTCOME: ${{ steps.action.outcome }}
+        run: '[ "$OUTCOME" = failure ]'
 
-  # Findings already known (a baseline report, or the base commit on a pull
-  # request) do not count: the gate passes on a fixture full of holes.
-  known-findings:
-    name: known findings do not count
+      - name: The minisign check accepts a good signature and refuses a bad one
+        run: |
+          # A throwaway key, signed with the same pinned minisign the check
+          # downloads: tests minisign-verify.sh, not the release key.
+          d="$RUNNER_TEMP/ms"; mkdir -p "$d"; cd "$d"
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64) p=minisign-0.12-linux.tar.gz m=minisign-linux/x86_64/minisign ;;
+            Linux/ARM64) p=minisign-0.12-linux.tar.gz m=minisign-linux/aarch64/minisign ;;
+            macOS/*) p=minisign-0.12-macos.zip m=minisign ;;
+            Windows/X64) p=minisign-0.12-win64.zip m=minisign-win64/x86_64/minisign.exe ;;
+          esac
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$p" "https://github.com/jedisct1/minisign/releases/download/0.12/$p"
+          case "$p" in *.zip) unzip -q "$p" "$m" ;; *) tar -xzf "$p" "$m" 2>/dev/null ;; esac
+          chmod +x "$m"
+          echo "release" >f
+          "./$m" -G -W -p k.pub -s k.key >/dev/null
+          "./$m" -S -s k.key -m f -x f.minisig >/dev/null
+          key="$(tail -1 k.pub)"
+          bash "$GITHUB_WORKSPACE/scripts/minisign-verify.sh" "$key" f f.minisig
+          echo "changed" >f
+          if bash "$GITHUB_WORKSPACE/scripts/minisign-verify.sh" "$key" f f.minisig; then exit 1; fi
+
+  ci:
+    name: lockpick ci on a fixture
     runs-on: ubuntu-latest
     permissions:
-      contents: read # check out and fetch the base commit
+      contents: read
+      pull-requests: write # the PR comment test, on pull requests only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: First run, to get a report
-        id: first
-        uses: ./
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: test/fixtures/vulnerable
-          fail-on: none
-          sarif: "false"
-          comment: "false"
-      - name: Keep the report as a baseline
-        shell: bash
-        env:
-          REPORT: ${{ steps.first.outputs.report }}
-        run: cp "$REPORT" "$GITHUB_WORKSPACE/lockpick-baseline.json"
-      - name: Second run with the baseline
-        id: second
-        uses: ./
-        with:
-          path: test/fixtures/vulnerable
-          baseline: lockpick-baseline.json
-          sarif: "false"
-          comment: "false" # the pr-comment job owns the PR comment
-      - shell: bash
-        env:
-          FINDINGS: ${{ steps.second.outputs.findings }}
-          COUNTED: ${{ steps.second.outputs.new-findings }}
-          BLOCKING: ${{ steps.second.outputs.blocking }}
+          repository: lockpickhq/lockpick
+          ref: ${{ env.LOCKPICK_SHA }}
+          path: lockpick-src
+          persist-credentials: false
+      - name: Build lockpick (rust-toolchain.toml of that commit)
+        working-directory: lockpick-src
         run: |
-          echo "findings=$FINDINGS counted=$COUNTED blocking=$BLOCKING"
-          [ "$FINDINGS" -gt 0 ]
-          [ "$COUNTED" = 0 ]
-          [ "$BLOCKING" = 0 ]
+          rustup toolchain install
+          cargo build --release --locked --bin lockpick
+          ./target/release/lockpick --version
+      - name: Fixture
+        run: bash test/make-fixture.sh lockpick-src/examples/next-supabase-safe "$RUNNER_TEMP/app"
 
-  # On a pull request: only what the PR adds to the fixture is counted and
-  # commented. A PR that leaves the fixture alone counts 0 and posts nothing.
-  pr-comment:
-    name: PR comment with new findings only
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read # check out and fetch the base commit
-      pull-requests: write # the action keeps its PR comment up to date
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./
-        id: lockpick
-        with:
-          path: test/fixtures/vulnerable
-          fail-on: none
-          sarif: "false"
-      - shell: bash
+      - id: new
+        name: lockpick ci --diff base
         env:
-          FINDINGS: ${{ steps.lockpick.outputs.findings }}
-          COUNTED: ${{ steps.lockpick.outputs.new-findings }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          LP_BIN: ${{ github.workspace }}/lockpick-src/target/release/lockpick
+          LP_PATH: ${{ runner.temp }}/app
+          LP_DIFF: base
+          LP_SARIF: "true"
+          LP_COMMENT: "false"
+        run: bash scripts/run.sh
+      - name: Fails for the new secret, and only for it
+        env:
+          CODE: ${{ steps.new.outputs.exit-code }}
+          SARIF: ${{ steps.new.outputs.sarif }}
         run: |
-          echo "findings=$FINDINGS new=$COUNTED"
-          # The action fetched the base commit. A PR that adds the fixture
-          # counts all of it; one that only changes it counts less.
-          if git cat-file -e "$BASE_SHA:test/fixtures/vulnerable" 2>/dev/null; then
-            [ "$COUNTED" -lt "$FINDINGS" ]
-          else
-            [ "$COUNTED" = "$FINDINGS" ]
-          fi
+          [ "$CODE" = 1 ]
+          jq -e '.runs[0].results | length == 1' "$SARIF"
+          jq -e '.runs[0].results[0].ruleId == "LP-SEC-002"' "$SARIF"
+          jq -e '.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri | endswith("lib/payments.ts")' "$SARIF"
+          # The key itself never reaches the SARIF file.
+          ! grep -Eq 'sk_live_51[A-Za-z0-9]{40}' "$SARIF"
 
-  # The installer refuses anything that is not exactly what the release
-  # workflow signed.
-  tamper:
-    name: refuses tampered releases
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
-      - name: Refuses a changed archive, a changed SHA256SUMS and the wrong version's signature
-        shell: bash
+      - id: none-new
+        name: lockpick ci --diff HEAD (nothing new)
+        env:
+          LP_BIN: ${{ github.workspace }}/lockpick-src/target/release/lockpick
+          LP_PATH: ${{ runner.temp }}/app
+          LP_DIFF: HEAD
+          LP_SARIF: "true"
+          LP_COMMENT: "false"
+        run: bash scripts/run.sh
+      - name: Passes although an old secret is there
+        env:
+          CODE: ${{ steps.none-new.outputs.exit-code }}
+          SARIF: ${{ steps.none-new.outputs.sarif }}
         run: |
-          set -u
-          v=0.1.2
-          src="$RUNNER_TEMP/release"
-          mkdir -p "$src"
-          for f in lockpick-x86_64-unknown-linux-musl.tar.gz SHA256SUMS SHA256SUMS.sigstore.json; do
-            curl --proto '=https' --tlsv1.2 -fsSL -o "$src/$f" "https://github.com/lockpickhq/lockpick-releases/releases/download/v$v/$f"
+          [ "$CODE" = 0 ]
+          jq -e '.runs[0].results | length == 0' "$SARIF"
+
+      - id: all
+        name: lockpick ci without a baseline
+        env:
+          LP_BIN: ${{ github.workspace }}/lockpick-src/target/release/lockpick
+          LP_PATH: ${{ runner.temp }}/app
+          LP_SARIF: "false"
+          LP_COMMENT: "false"
+          LP_LANG: pt
+        run: bash scripts/run.sh
+      - name: Fails for both secrets, writes no SARIF
+        env:
+          CODE: ${{ steps.all.outputs.exit-code }}
+          SARIF: ${{ steps.all.outputs.sarif }}
+        run: '[ "$CODE" = 1 ] && [ -z "$SARIF" ]'
+
+      - name: fail-on none passes; bad inputs are refused
+        env:
+          LP_BIN: ${{ github.workspace }}/lockpick-src/target/release/lockpick
+          LP_PATH: ${{ runner.temp }}/app
+        run: |
+          out="$RUNNER_TEMP/o"
+          LP_FAIL_ON=none LP_SARIF=false LP_COMMENT=false GITHUB_OUTPUT="$out" bash scripts/run.sh
+          grep -qx 'exit-code=0' "$out"
+          bad() { if env "$@" LP_COMMENT=false GITHUB_OUTPUT="$out" bash scripts/run.sh; then echo "accepted: $*"; exit 1; fi; }
+          bad LP_FAIL_ON=severe LP_SARIF=false
+          bad LP_SARIF=yes
+          bad LP_LANG=fr LP_SARIF=false
+          bad LP_BASELINE=main LP_DIFF=main LP_SARIF=false
+
+      - id: comment
+        name: The PR comment, posted once and kept up to date
+        if: github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
+        env:
+          LP_BIN: ${{ github.workspace }}/lockpick-src/target/release/lockpick
+          LP_PATH: ${{ runner.temp }}/app
+          LP_DIFF: base
+          LP_SARIF: "false"
+          LP_COMMENT: "true"
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          for run in 1 2; do
+            GITHUB_OUTPUT="$RUNNER_TEMP/comment-$run" bash scripts/run.sh
+            grep -qx 'exit-code=1' "$RUNNER_TEMP/comment-$run"
           done
-          export GITHUB_OUTPUT="$RUNNER_TEMP/out"
-          expect_fail() { # name, then env assignments
-            name="$1"; shift
-            if env "$@" bash scripts/install.sh; then echo "::error::accepted: $name"; exit 1; fi
-            echo "refused, as expected: $name"
-          }
-          # Untouched files install.
-          LP_VERSION=$v LP_ASSET_DIR="$src" bash scripts/install.sh
-
-          bad="$RUNNER_TEMP/bad-archive"; cp -r "$src" "$bad"
-          printf 'x' >> "$bad/lockpick-x86_64-unknown-linux-musl.tar.gz"
-          expect_fail "one byte appended to the archive" LP_VERSION=$v LP_ASSET_DIR="$bad"
-
-          bad="$RUNNER_TEMP/bad-sums"; cp -r "$src" "$bad"
-          sha256sum "$bad/lockpick-x86_64-unknown-linux-musl.tar.gz" | sed 's|  .*/|  |' > "$bad/SHA256SUMS"
-          printf 'x' >> "$bad/lockpick-x86_64-unknown-linux-musl.tar.gz"
-          sha256sum "$bad/lockpick-x86_64-unknown-linux-musl.tar.gz" | sed 's|  .*/|  |' > "$bad/SHA256SUMS"
-          expect_fail "SHA256SUMS rewritten to match a changed archive" LP_VERSION=$v LP_ASSET_DIR="$bad"
-
-          expect_fail "a signature made for another version" LP_VERSION=0.1.1 LP_ASSET_DIR="$src"
-          expect_fail "a version that does not exist" LP_VERSION=0.0.0
-          expect_fail "an option-like version" LP_VERSION=--help
-          expect_fail "a releases repo with a path" LP_VERSION=$v LP_RELEASES_REPO=../../evil
+          n="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate             --jq '[.[] | select(.user.type == "Bot" and (.body | startswith("<!-- lockpick:ci -->")))] | length')"
+          echo "lockpick comments on this PR: $n"
+          [ "$n" = 1 ]
