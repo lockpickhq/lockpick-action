@@ -6,7 +6,7 @@
 # In:  LP_VERSION (input `version`)
 # Out: dir, version, archive, sigstore, minisig (step outputs)
 set -euo pipefail
-# shellcheck source=lib.sh
+# shellcheck source=scripts/lib.sh
 . "$(dirname "$0")/lib.sh"
 
 # Releases are published only here (see release.yml in lockpickhq/lockpick).

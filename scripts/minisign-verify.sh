@@ -7,7 +7,7 @@
 # RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3, when it was
 # pinned). A minisign already on the runner is never used.
 set -euo pipefail
-# shellcheck source=lib.sh
+# shellcheck source=scripts/lib.sh
 . "$(dirname "$0")/lib.sh"
 
 [ $# -eq 3 ] || die "usage: minisign-verify.sh <public key> <file> <signature>"

@@ -13,7 +13,7 @@
 # Out: bin (step output): path of the verified lockpick binary
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-# shellcheck source=lib.sh
+# shellcheck source=scripts/lib.sh
 . "$here/lib.sh"
 
 # The official minisign release key of lockpick.

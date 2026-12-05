@@ -7,7 +7,7 @@
 #      LP_SARIF, LP_COMMENT, LP_LANG; GITHUB_TOKEN only when commenting.
 # Out: exit-code, sarif (step outputs)
 set -euo pipefail
-# shellcheck source=lib.sh
+# shellcheck source=scripts/lib.sh
 . "$(dirname "$0")/lib.sh"
 
 [ -n "${LP_BIN:-}" ] || die "no verified lockpick binary"
