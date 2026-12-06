@@ -39,7 +39,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0 # the pull request's target branch, to compare with
-      - uses: lockpickhq/lockpick-action@<commit-sha> # v1
+      - uses: lockpickhq/lockpick-action@b4e40507737dad98c8e659aad57622d3f3f4d12c # v1
         with:
           fail-on: high
 ```
@@ -93,7 +93,7 @@ git add .lockpick-baseline.json
 ```
 
 ```yaml
-      - uses: lockpickhq/lockpick-action@<commit-sha> # v1
+      - uses: lockpickhq/lockpick-action@b4e40507737dad98c8e659aad57622d3f3f4d12c # v1
         with:
           baseline: .lockpick-baseline.json
 ```
